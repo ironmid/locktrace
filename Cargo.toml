@@ -4,7 +4,7 @@ version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Find out which process was locking a file on Windows, even after the lock is gone"
-repository = "https://github.com/ironbabatekkral/locktrace"
+repository = "https://github.com/ironmid/locktrace"
 keywords = ["windows", "file-lock", "etw", "ebusy", "debugging"]
 categories = ["command-line-utilities", "development-tools::debugging"]
 

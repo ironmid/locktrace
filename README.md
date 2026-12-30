@@ -23,14 +23,14 @@ it failed*, for how long, and when it was released.
 ## Install
 
 Windows 10 or 11, 64-bit. Download `locktrace.exe` from the
-[latest release](https://github.com/ironbabatekkral/locktrace/releases/latest) and put it in a
+[latest release](https://github.com/ironmid/locktrace/releases/latest) and put it in a
 folder on your `PATH`. It is a single file with nothing else to install. It is not code-signed, so
 SmartScreen may warn on first start.
 
 Or build it with [Rust](https://rustup.rs):
 
 ```powershell
-cargo install --git https://github.com/ironbabatekkral/locktrace
+cargo install --git https://github.com/ironmid/locktrace
 ```
 
 ## Use
