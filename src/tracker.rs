@@ -1,7 +1,7 @@
 //! Pure state machine: file events in, lock conflicts out. No Windows calls,
 //! so every rule here is unit-testable without elevation.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -167,7 +167,9 @@ pub struct Tracker<L> {
     next_handle: u64,
     latest: HashMap<ConflictKey, usize>,
     waiting: HashMap<u64, Vec<(usize, usize)>>,
-    pub conflicts: Vec<Conflict>,
+    next_conflict: usize,
+    /// By number, in order of appearance; `prune` leaves gaps.
+    pub conflicts: BTreeMap<usize, Conflict>,
 }
 
 fn key(path: &str) -> String {
@@ -199,7 +201,8 @@ impl<L: FnMut(&str) -> Vec<u32>> Tracker<L> {
             next_handle: 0,
             latest: HashMap::new(),
             waiting: HashMap::new(),
-            conflicts: Vec::new(),
+            next_conflict: 0,
+            conflicts: BTreeMap::new(),
         }
     }
 
@@ -328,7 +331,9 @@ impl<L: FnMut(&str) -> Vec<u32>> Tracker<L> {
         self.unlink(&key(&handle.path), file);
         let mut updates = Vec::new();
         for (conflict, holder) in self.waiting.remove(&handle.id).unwrap_or_default() {
-            self.conflicts[conflict].holders[holder].released = Some(time);
+            if let Some(conflict) = self.conflicts.get_mut(&conflict) {
+                conflict.holders[holder].released = Some(time);
+            }
             updates.push(Update::Released(conflict, holder));
         }
         updates
@@ -499,14 +504,16 @@ impl<L: FnMut(&str) -> Vec<u32>> Tracker<L> {
             op: conflict.op,
             path: key(&conflict.path),
         };
-        if let Some(&index) = self.latest.get(&conflict_key)
-            && identity(&self.conflicts[index].holders) == identity(&conflict.holders)
+        if let Some(index) = self.latest.get(&conflict_key)
+            && let Some(known) = self.conflicts.get_mut(index)
+            && identity(&known.holders) == identity(&conflict.holders)
         {
-            self.conflicts[index].count += 1;
-            self.conflicts[index].last = conflict.last;
+            known.count += 1;
+            known.last = conflict.last;
             return Vec::new();
         }
-        let index = self.conflicts.len();
+        let index = self.next_conflict;
+        self.next_conflict += 1;
         for (position, holder) in conflict.holders.iter().enumerate() {
             if let Some(handle) = holder.handle {
                 self.waiting
@@ -516,8 +523,30 @@ impl<L: FnMut(&str) -> Vec<u32>> Tracker<L> {
             }
         }
         self.latest.insert(conflict_key, index);
-        self.conflicts.push(conflict);
+        self.conflicts.insert(index, conflict);
         vec![Update::New(index)]
+    }
+
+    /// Forgets conflicts that ended before `before` and exited processes nothing refers to, so
+    /// that `watch` can run for days. A later retry shows up as a new conflict.
+    pub fn prune(&mut self, before: i64) {
+        let waiting: HashSet<usize> = self.waiting.values().flatten().map(|w| w.0).collect();
+        self.conflicts
+            .retain(|index, c| c.last >= before || waiting.contains(index));
+        let conflicts = &self.conflicts;
+        self.latest.retain(|_, index| conflicts.contains_key(index));
+
+        // The opener of an inherited handle is named long after it has exited, and the
+        // process tree is followed through exited parents.
+        let mut needed: HashSet<u32> = self.handles.values().map(|h| h.pid).collect();
+        needed.extend(
+            self.processes
+                .values()
+                .filter(|p| p.alive)
+                .map(|p| p.parent),
+        );
+        self.processes
+            .retain(|pid, p| p.alive || needed.contains(pid));
     }
 }
 
@@ -602,7 +631,7 @@ mod tests {
             self.end(status)
         }
         fn holders(&self, index: usize) -> Vec<(u32, Confidence)> {
-            let holders = &self.t.conflicts[index].holders;
+            let holders = &self.t.conflicts[&index].holders;
             holders
                 .iter()
                 .map(|h| (h.process.pid, h.confidence))
@@ -618,14 +647,14 @@ mod tests {
         let hit = s.open(VICTIM, 200, 7, r"c:\REPO\Out.dll", STATUS_SHARING_VIOLATION);
         assert_eq!(hit, [Update::New(0)]);
         assert_eq!(s.holders(0), [(HOLDER, Confidence::Likely)]);
-        assert_eq!(s.t.conflicts[0].holders[0].process.name, "indexer.exe");
+        assert_eq!(s.t.conflicts[&0].holders[0].process.name, "indexer.exe");
         assert_eq!(
             s.send(HOLDER, Kind::Cleanup { file: 100 }),
             [Update::Released(0, 0)]
         );
-        let h = &s.t.conflicts[0].holders[0];
-        assert!(h.opened.unwrap() < s.t.conflicts[0].first);
-        assert!(h.released.unwrap() > s.t.conflicts[0].first);
+        let h = &s.t.conflicts[&0].holders[0];
+        assert!(h.opened.unwrap() < s.t.conflicts[&0].first);
+        assert!(h.released.unwrap() > s.t.conflicts[&0].first);
     }
 
     #[test]
@@ -665,13 +694,13 @@ mod tests {
         for _ in 0..5 {
             s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
         }
-        assert_eq!((s.t.conflicts.len(), s.t.conflicts[0].count), (1, 5));
+        assert_eq!((s.t.conflicts.len(), s.t.conflicts[&0].count), (1, 5));
         s.send(HOLDER, Kind::Cleanup { file: 100 });
         // Same process and recycled address, but a different handle.
         s.open(HOLDER, 100, 0, FILE, 0);
         s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
         assert_eq!(s.t.conflicts.len(), 2);
-        assert_eq!(s.t.conflicts[1].holders[0].released, None);
+        assert_eq!(s.t.conflicts[&1].holders[0].released, None);
     }
 
     #[test]
@@ -691,7 +720,7 @@ mod tests {
         s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
         s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
         assert_eq!(s.holders(0), [(HOLDER, Confidence::Live)]);
-        assert_eq!(s.t.conflicts[0].count, 2);
+        assert_eq!(s.t.conflicts[&0].count, 2);
         drop(s);
         assert_eq!(calls, 1);
     }
@@ -709,7 +738,7 @@ mod tests {
         s.open(HOLDER, 100, 0, FILE, 0);
         s.send(HOLDER, Kind::ProcessEnd { pid: HOLDER });
         s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
-        assert!(s.t.conflicts[0].holders[0].opener_exited);
+        assert!(s.t.conflicts[&0].holders[0].opener_exited);
         assert_eq!(
             s.holders(0),
             [(HOLDER, Confidence::Likely), (31, Confidence::Live)]
@@ -722,7 +751,7 @@ mod tests {
         s.open(HOLDER, 100, 7, FILE, 0);
         s.open(VICTIM, 200, 7, r"C:\repo\out.tmp", 0);
         s.rename(VICTIM, 200, FILE, STATUS_ACCESS_DENIED);
-        assert_eq!(s.t.conflicts[0].op, Op::Rename);
+        assert_eq!(s.t.conflicts[&0].op, Op::Rename);
         assert_eq!(s.holders(0), [(HOLDER, Confidence::Likely)]);
     }
 
@@ -733,7 +762,7 @@ mod tests {
         s.open(HOLDER, 101, 7, r"C:\repo\pkg-old\b.js", 0);
         s.open(VICTIM, 200, 7, r"C:\repo\pkg", 0);
         s.rename(VICTIM, 200, r"C:\repo\pkg2", STATUS_ACCESS_DENIED);
-        let paths: Vec<_> = s.t.conflicts[0]
+        let paths: Vec<_> = s.t.conflicts[&0]
             .holders
             .iter()
             .map(|h| h.path.as_str())
@@ -811,6 +840,39 @@ mod tests {
         assert_eq!(
             s.open(40, 200, 7, FILE, STATUS_SHARING_VIOLATION),
             [Update::New(0)]
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_only_what_is_still_going_on() {
+        let mut s = sim_with(
+            Scope {
+                descendants_of: None,
+                under: None,
+            },
+            |_| Vec::new(),
+        );
+        s.open(HOLDER, 100, 0, r"C:\done", 0);
+        s.open(VICTIM, 200, 7, r"C:\done", STATUS_SHARING_VIOLATION);
+        s.send(HOLDER, Kind::Cleanup { file: 100 });
+        s.open(HOLDER, 101, 0, FILE, 0);
+        s.open(VICTIM, 200, 7, FILE, STATUS_SHARING_VIOLATION);
+        for pid in [HOLDER, VICTIM] {
+            s.send(pid, Kind::ProcessEnd { pid });
+        }
+        s.t.prune(s.now + 1);
+
+        assert_eq!(s.t.conflicts.keys().collect::<Vec<_>>(), [&1]);
+        assert_eq!(s.t.latest.len(), 1);
+        assert!(s.t.processes.contains_key(&HOLDER) && !s.t.processes.contains_key(&VICTIM));
+        assert_eq!(
+            s.send(HOLDER, Kind::Cleanup { file: 101 }),
+            [Update::Released(1, 0)]
+        );
+        // The old number is not handed out again.
+        assert_eq!(
+            s.open(10, 200, 7, r"C:\done", STATUS_SHARING_VIOLATION),
+            [Update::New(2)]
         );
     }
 }

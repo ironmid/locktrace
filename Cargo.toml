@@ -1,6 +1,6 @@
 [package]
 name = "locktrace"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Find out which process was locking a file on Windows, even after the lock is gone"

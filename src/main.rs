@@ -24,6 +24,9 @@ use win::PathResolver;
 const EXIT_INTERNAL: u8 = 125;
 const EXIT_NOT_FOUND: u8 = 127;
 
+/// `watch` forgets finished conflicts this often, in 100 ns ticks.
+const PRUNE_INTERVAL: i64 = 60 * 10_000_000;
+
 /// Find out which process was locking a file, even after the lock is gone.
 ///
 /// Needs an elevated terminal (Run as administrator).
@@ -155,7 +158,7 @@ fn run(all: bool, json: Option<&Path>, command: &[OsString]) -> Result<ExitCode,
     let conflicts = &tracker.conflicts;
     let exit_code = status.code().unwrap_or(EXIT_INTERNAL.into());
     let mut out = String::from("\n");
-    for conflict in conflicts {
+    for conflict in conflicts.values() {
         out += &report::text(conflict);
         out.push('\n');
     }
@@ -172,7 +175,7 @@ fn run(all: bool, json: Option<&Path>, command: &[OsString]) -> Result<ExitCode,
         let report = RunReport {
             exit_code,
             events_lost: lost,
-            conflicts: conflicts.iter().map(report::json).collect(),
+            conflicts: conflicts.values().map(report::json).collect(),
         };
         let text = serde_json::to_string_pretty(&report).expect("report is plain data");
         std::fs::write(path, text + "\n")
@@ -206,17 +209,22 @@ fn watch(path: Option<&Path>, json: bool) -> Result<ExitCode, Failure> {
     let mut stdout = std::io::stdout();
     eprintln!("locktrace: recording, press Ctrl+C to stop");
 
+    let mut pruned = 0;
     session.consume(|event| {
+        if event.time - pruned > PRUNE_INTERVAL {
+            tracker.prune(pruned);
+            pruned = event.time;
+        }
         for update in tracker.handle(with_dos_path(&mut resolver, event)) {
             let line = match update {
                 Update::New(i) if json => {
-                    let object = report::json(&tracker.conflicts[i]);
+                    let object = report::json(&tracker.conflicts[&i]);
                     Some(serde_json::to_string(&object).expect("report is plain data") + "\n")
                 }
-                Update::New(i) => Some(report::text(&tracker.conflicts[i]) + "\n"),
+                Update::New(i) => Some(report::text(&tracker.conflicts[&i]) + "\n"),
                 Update::Released(..) if json => None,
                 Update::Released(i, h) => {
-                    let conflict = &tracker.conflicts[i];
+                    let conflict = &tracker.conflicts[&i];
                     report::released_text(conflict, &conflict.holders[h]).map(|t| t + "\n")
                 }
             };
